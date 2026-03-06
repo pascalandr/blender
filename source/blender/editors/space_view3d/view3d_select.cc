@@ -4491,7 +4491,7 @@ static bool do_object_box_select(bContext *C,
   const eV3DSelectObjectFilter select_filter = ED_view3d_select_filter_from_mode(vc->scene,
                                                                                   vc->obact);
   const eV3DSelectMode select_mode = ts->select_through ? VIEW3D_SELECT_ALL :
-                                                         VIEW3D_SELECT_PICK_ALL;
+                                                         VIEW3D_SELECT_PICK_NEAREST;
   const int hits = view3d_gpu_select(vc, &buffer, rect, select_mode, select_filter);
 
   Map<uint, Base *> id_to_base;
@@ -4522,6 +4522,7 @@ static bool do_object_box_select(bContext *C,
     }
 
     const bool is_inside = bases_inside.contains(base);
+
     const bool is_select = base->flag & BASE_SELECTED;
     const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
     if (sel_op_result != -1) {
