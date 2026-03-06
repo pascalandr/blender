@@ -1779,6 +1779,7 @@ typedef struct ToolSettings {
   char edge_mode;
 
   char edge_mode_live_unwrap;
+  char mesh_select_through;
 
   /* Transform. */
 
@@ -1786,8 +1787,6 @@ typedef struct ToolSettings {
   char transform_flag;
   /** Snap elements (per space-type), #eSnapMode. */
   char snap_node_mode;
-
-  char _pad;
 
   short snap_mode;
   short snap_uv_mode;

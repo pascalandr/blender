@@ -807,10 +807,10 @@ static void do_lasso_select_mesh__doSelectEdge_pass1(void *user_data,
   }
 }
 
-static void do_lasso_select_mesh__doSelectFace(void *user_data,
-                                               BMFace *efa,
-                                               const float screen_co[2],
-                                               int /*index*/)
+static void do_lasso_select_mesh__doSelectFaceCenter(void *user_data,
+                                                     BMFace *efa,
+                                                     const float screen_co[2],
+                                                     int /*index*/)
 {
   LassoSelectUserData *data = static_cast<LassoSelectUserData *>(user_data);
   const bool is_select = BM_elem_flag_test(efa, BM_ELEM_SELECT);
@@ -824,6 +824,50 @@ static void do_lasso_select_mesh__doSelectFace(void *user_data,
       data->uv_selctx->face_select_set(efa, sel_op_result);
     }
 
+    data->is_changed = true;
+  }
+}
+
+static void do_lasso_select_mesh__doSelectFace(void *user_data,
+                                               BMFace *efa,
+                                               const float screen_co[][2],
+                                               int total_count,
+                                               rctf *screen_rect,
+                                               bool *face_hit)
+{
+  LassoSelectUserData *data = static_cast<LassoSelectUserData *>(user_data);
+
+  if (!BLI_rctf_isect(data->rect_fl, screen_rect, nullptr)) {
+    return;
+  }
+
+  bool is_inside = false;
+  for (int i = 0; i < total_count; i++) {
+    const int a = i;
+    const int b = (i + 1) % total_count;
+    is_inside = BLI_lasso_is_edge_inside(
+        data->mcoords, screen_co[a][0], screen_co[a][1], screen_co[b][0], screen_co[b][1], IS_CLIPPED);
+    if (is_inside) {
+      break;
+    }
+  }
+
+  if (!is_inside) {
+    const float point[2] = {float(data->mcoords[0][0]), float(data->mcoords[0][1])};
+    if (total_count >= 3) {
+      is_inside = isect_point_poly_v2(point, screen_co, total_count);
+    }
+  }
+
+  *face_hit = is_inside;
+
+  const bool is_select = BM_elem_flag_test(efa, BM_ELEM_SELECT);
+  const int sel_op_result = ED_select_op_action_deselected(data->sel_op, is_select, is_inside);
+  if (sel_op_result != -1) {
+    BM_face_select_set(data->vc->em->bm, efa, sel_op_result);
+    if (data->uv_selctx) {
+      data->uv_selctx->face_select_set(efa, sel_op_result);
+    }
     data->is_changed = true;
   }
 }
@@ -859,7 +903,7 @@ static bool do_lasso_select_mesh(const ViewContext *vc,
 
   GPU_matrix_set(vc->rv3d->viewmat);
 
-  const bool use_zbuf = !XRAY_FLAG_ENABLED(vc->v3d);
+  const bool use_zbuf = !ts->mesh_select_through;
 
   EditSelectBuf_Cache *esel = static_cast<EditSelectBuf_Cache *>(wm_userdata->data);
   if (use_zbuf) {
@@ -892,9 +936,10 @@ static bool do_lasso_select_mesh(const ViewContext *vc,
 
     const eV3DProjTest clip_flag = V3D_PROJ_TEST_CLIP_NEAR |
                                    (use_zbuf ? (eV3DProjTest)0 : V3D_PROJ_TEST_CLIP_BB);
-    /* Fully inside. */
-    mesh_foreachScreenEdge_clip_bb_segment(
-        vc, do_lasso_select_mesh__doSelectEdge_pass0, &data_for_edge, clip_flag);
+    if (!ts->mesh_select_through) {
+      mesh_foreachScreenEdge_clip_bb_segment(
+          vc, do_lasso_select_mesh__doSelectEdge_pass0, &data_for_edge, clip_flag);
+    }
     if (data.is_done == false) {
       /* Fall back to partially inside.
        * Clip content to account for edges partially behind the view. */
@@ -906,13 +951,17 @@ static bool do_lasso_select_mesh(const ViewContext *vc,
   }
 
   if (ts->selectmode & SCE_SELECT_FACE) {
-    if (use_zbuf) {
+    if (ts->mesh_select_through) {
+      mesh_foreachScreenFaceVerts(
+          vc, do_lasso_select_mesh__doSelectFace, &data, V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_BB);
+    }
+    else if (use_zbuf) {
       data.is_changed |= edbm_backbuf_check_and_select_faces(
           esel, vc->depsgraph, vc->obedit, vc->em, data.uv_selctx, sel_op);
     }
     else {
-      mesh_foreachScreenFace(
-          vc, do_lasso_select_mesh__doSelectFace, &data, V3D_PROJ_TEST_CLIP_DEFAULT);
+      mesh_foreachScreenFaceCenter(
+          vc, do_lasso_select_mesh__doSelectFaceCenter, &data, V3D_PROJ_TEST_CLIP_DEFAULT);
     }
   }
 
@@ -4067,10 +4116,10 @@ static void do_mesh_box_select__doSelectEdge_pass1(void *user_data,
     data->is_changed = true;
   }
 }
-static void do_mesh_box_select__doSelectFace(void *user_data,
-                                             BMFace *efa,
-                                             const float screen_co[2],
-                                             int /*index*/)
+static void do_mesh_box_select__doSelectFaceCenter(void *user_data,
+                                                   BMFace *efa,
+                                                   const float screen_co[2],
+                                                   int /*index*/)
 {
   BoxSelectUserData *data = static_cast<BoxSelectUserData *>(user_data);
   const bool is_select = BM_elem_flag_test(efa, BM_ELEM_SELECT);
@@ -4082,6 +4131,49 @@ static void do_mesh_box_select__doSelectFace(void *user_data,
       data->uv_selctx->face_select_set(efa, sel_op_result);
     }
 
+    data->is_changed = true;
+  }
+}
+
+static void do_mesh_box_select__doSelectFace(void *user_data,
+                                             BMFace *efa,
+                                             const float screen_co[][2],
+                                             int total_count,
+                                             rctf *screen_rect,
+                                             bool *face_hit)
+{
+  BoxSelectUserData *data = static_cast<BoxSelectUserData *>(user_data);
+
+  if (!BLI_rctf_isect(data->rect_fl, screen_rect, nullptr)) {
+    return;
+  }
+
+  bool is_inside = false;
+  for (int i = 0; i < total_count; i++) {
+    const int a = i;
+    const int b = (i + 1) % total_count;
+    is_inside = edge_inside_rect(data->rect_fl, screen_co[a], screen_co[b]);
+    if (is_inside) {
+      break;
+    }
+  }
+
+  if (!is_inside) {
+    const float point[2] = {data->rect_fl->xmax, data->rect_fl->ymax};
+    if (total_count >= 3) {
+      is_inside = isect_point_poly_v2(point, screen_co, total_count);
+    }
+  }
+
+  *face_hit = is_inside;
+
+  const bool is_select = BM_elem_flag_test(efa, BM_ELEM_SELECT);
+  const int sel_op_result = ED_select_op_action_deselected(data->sel_op, is_select, is_inside);
+  if (sel_op_result != -1) {
+    BM_face_select_set(data->vc->em->bm, efa, sel_op_result);
+    if (data->uv_selctx) {
+      data->uv_selctx->face_select_set(efa, sel_op_result);
+    }
     data->is_changed = true;
   }
 }
@@ -4111,7 +4203,7 @@ static bool do_mesh_box_select(const ViewContext *vc,
 
   GPU_matrix_set(vc->rv3d->viewmat);
 
-  const bool use_zbuf = !XRAY_FLAG_ENABLED(vc->v3d);
+  const bool use_zbuf = !ts->mesh_select_through;
 
   EditSelectBuf_Cache *esel = static_cast<EditSelectBuf_Cache *>(wm_userdata->data);
   if (use_zbuf) {
@@ -4144,9 +4236,10 @@ static bool do_mesh_box_select(const ViewContext *vc,
 
     const eV3DProjTest clip_flag = V3D_PROJ_TEST_CLIP_NEAR |
                                    (use_zbuf ? (eV3DProjTest)0 : V3D_PROJ_TEST_CLIP_BB);
-    /* Fully inside. */
-    mesh_foreachScreenEdge_clip_bb_segment(
-        vc, do_mesh_box_select__doSelectEdge_pass0, &cb_data, clip_flag);
+    if (!ts->mesh_select_through) {
+      mesh_foreachScreenEdge_clip_bb_segment(
+          vc, do_mesh_box_select__doSelectEdge_pass0, &cb_data, clip_flag);
+    }
     if (data.is_done == false) {
       /* Fall back to partially inside.
        * Clip content to account for edges partially behind the view. */
@@ -4158,13 +4251,17 @@ static bool do_mesh_box_select(const ViewContext *vc,
   }
 
   if (ts->selectmode & SCE_SELECT_FACE) {
-    if (use_zbuf) {
+    if (ts->mesh_select_through) {
+      mesh_foreachScreenFaceVerts(
+          vc, do_mesh_box_select__doSelectFace, &data, V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_BB);
+    }
+    else if (use_zbuf) {
       data.is_changed |= edbm_backbuf_check_and_select_faces(
           esel, vc->depsgraph, vc->obedit, vc->em, data.uv_selctx, sel_op);
     }
     else {
-      mesh_foreachScreenFace(
-          vc, do_mesh_box_select__doSelectFace, &data, V3D_PROJ_TEST_CLIP_DEFAULT);
+      mesh_foreachScreenFaceCenter(
+          vc, do_mesh_box_select__doSelectFaceCenter, &data, V3D_PROJ_TEST_CLIP_DEFAULT);
     }
   }
 
@@ -4776,10 +4873,10 @@ static void mesh_circle_doSelectEdge(void *user_data,
     data->is_changed = true;
   }
 }
-static void mesh_circle_doSelectFace(void *user_data,
-                                     BMFace *efa,
-                                     const float screen_co[2],
-                                     int /*index*/)
+static void mesh_circle_doSelectFaceCenter(void *user_data,
+                                           BMFace *efa,
+                                           const float screen_co[2],
+                                           int /*index*/)
 {
   CircleSelectUserData *data = static_cast<CircleSelectUserData *>(user_data);
 
@@ -4789,6 +4886,46 @@ static void mesh_circle_doSelectFace(void *user_data,
       data->uv_selctx->face_select_set(efa, data->select);
     }
 
+    data->is_changed = true;
+  }
+}
+
+static void mesh_circle_doSelectFace(void *user_data,
+                                     BMFace *efa,
+                                     const float screen_co[][2],
+                                     int total_count,
+                                     rctf *screen_rect,
+                                     bool *face_hit)
+{
+  CircleSelectUserData *data = static_cast<CircleSelectUserData *>(user_data);
+
+  if (!BLI_rctf_isect_circle(screen_rect, data->mval_fl, data->radius)) {
+    return;
+  }
+
+  bool is_inside = false;
+  for (int i = 0; i < total_count; i++) {
+    const int a = i;
+    const int b = (i + 1) % total_count;
+    is_inside = edge_inside_circle(data->mval_fl, data->radius, screen_co[a], screen_co[b]);
+    if (is_inside) {
+      break;
+    }
+  }
+
+  if (!is_inside) {
+    if (total_count >= 3) {
+      is_inside = isect_point_poly_v2(data->mval_fl, screen_co, total_count);
+    }
+  }
+
+  *face_hit = is_inside;
+
+  if (is_inside) {
+    BM_face_select_set(data->vc->em->bm, efa, data->select);
+    if (data->uv_selctx) {
+      data->uv_selctx->face_select_set(efa, data->select);
+    }
     data->is_changed = true;
   }
 }
@@ -4824,7 +4961,7 @@ static bool mesh_circle_select(const ViewContext *vc,
 
   view3d_userdata_circleselect_init(&data, vc, select, mval, rad);
 
-  const bool use_zbuf = !XRAY_FLAG_ENABLED(vc->v3d);
+  const bool use_zbuf = !ts->mesh_select_through;
 
   if (use_zbuf) {
     if (wm_userdata->data == nullptr) {
@@ -4877,7 +5014,11 @@ static bool mesh_circle_select(const ViewContext *vc,
   }
 
   if (ts->selectmode & SCE_SELECT_FACE) {
-    if (use_zbuf) {
+    if (ts->mesh_select_through) {
+      mesh_foreachScreenFaceVerts(
+          vc, mesh_circle_doSelectFace, &data, V3D_PROJ_TEST_CLIP_NEAR | V3D_PROJ_TEST_CLIP_BB);
+    }
+    else if (use_zbuf) {
       if (esel->select_bitmap != nullptr) {
         changed |= edbm_backbuf_check_and_select_faces(esel,
                                                        vc->depsgraph,
@@ -4888,7 +5029,8 @@ static bool mesh_circle_select(const ViewContext *vc,
       }
     }
     else {
-      mesh_foreachScreenFace(vc, mesh_circle_doSelectFace, &data, V3D_PROJ_TEST_CLIP_DEFAULT);
+      mesh_foreachScreenFaceCenter(
+          vc, mesh_circle_doSelectFaceCenter, &data, V3D_PROJ_TEST_CLIP_DEFAULT);
     }
   }
 
