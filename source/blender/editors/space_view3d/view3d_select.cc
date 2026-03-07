@@ -6,6 +6,7 @@
  * \ingroup spview3d
  */
 
+#include <cmath>
 #include <cfloat>
 #include <cstring>
 #include <optional>
@@ -24,6 +25,7 @@
 #include "MEM_guardedalloc.h"
 
 #include "BLI_bitmap.h"
+#include "BLI_bitmap_draw_2d.h"
 #include "BLI_function_ref.hh"
 #include "BLI_lasso_2d.hh"
 #include "BLI_listbase.h"
@@ -573,6 +575,164 @@ static void do_lasso_tag_pose(const ViewContext *vc, const Span<int2> mcoords)
                          V3D_PROJ_TEST_CLIP_DEFAULT | V3D_PROJ_TEST_CLIP_CONTENT_DEFAULT);
 }
 
+struct ObjectSelectSurfaceContext {
+  short v3d_flag;
+  short v3d_flag2;
+  int overlay_flag;
+};
+
+static ObjectSelectSurfaceContext object_select_surface_context_begin(View3D *v3d)
+{
+  ObjectSelectSurfaceContext ctx = {
+      static_cast<short>(v3d->flag), static_cast<short>(v3d->flag2), v3d->overlay.flag};
+  v3d->flag2 |= V3D_HIDE_OVERLAYS;
+  v3d->flag &= ~V3D_DRAW_CENTERS;
+  v3d->overlay.flag |= V3D_OVERLAY_HIDE_OBJECT_XTRAS | V3D_OVERLAY_HIDE_OBJECT_ORIGINS |
+                       V3D_OVERLAY_HIDE_MOTION_PATHS;
+  return ctx;
+}
+
+static void object_select_surface_context_end(View3D *v3d,
+                                              const ObjectSelectSurfaceContext &ctx)
+{
+  v3d->flag = ctx.v3d_flag;
+  v3d->flag2 = ctx.v3d_flag2;
+  v3d->overlay.flag = ctx.overlay_flag;
+}
+
+static blender::Map<uint32_t, Base *> object_select_id_base_map_create(const View3D *v3d,
+                                                                       ListBase *object_bases)
+{
+  blender::Map<uint32_t, Base *> base_by_object_select_id;
+
+  LISTBASE_FOREACH (Base *, base, object_bases) {
+    if (!BASE_SELECTABLE(v3d, base)) {
+      continue;
+    }
+
+    const uint32_t select_id = base->object->runtime->select_id;
+    const uint32_t object_select_id = select_id & 0xFFFF;
+    if (object_select_id != 0) {
+      base_by_object_select_id.add(object_select_id, base);
+    }
+  }
+
+  return base_by_object_select_id;
+}
+
+static void object_select_surface_hits_apply(
+    const blender::Span<GPUSelectResult> hit_results,
+    const blender::Map<uint32_t, Base *> &base_by_object_select_id,
+    blender::Set<Base *> &r_bases_inside)
+{
+  for (const GPUSelectResult &hit_result : hit_results) {
+    const uint32_t object_select_id = hit_result.id & 0xFFFF;
+    if (Base *base = base_by_object_select_id.lookup_default(object_select_id, nullptr)) {
+      r_bases_inside.add(base);
+    }
+  }
+}
+
+static bool object_select_surface_rect_exec(
+    const ViewContext *vc,
+    const rcti &rect,
+    const eV3DSelectObjectFilter select_filter,
+    const blender::Map<uint32_t, Base *> &base_by_object_select_id,
+    blender::Set<Base *> &r_bases_inside)
+{
+  if (BLI_rcti_is_empty(&rect)) {
+    return true;
+  }
+
+  GPUSelectBuffer buffer;
+  const int hits = view3d_gpu_select(vc, &buffer, &rect, VIEW3D_SELECT_ALL, select_filter);
+  if (hits >= 0) {
+    object_select_surface_hits_apply(
+        buffer.storage.as_span().take_front(hits), base_by_object_select_id, r_bases_inside);
+    return true;
+  }
+
+  const int width = BLI_rcti_size_x(&rect);
+  const int height = BLI_rcti_size_y(&rect);
+  if ((width > 1) || (height > 1)) {
+    if (width >= height && width > 1) {
+      const int xmid = rect.xmin + (width / 2);
+      const rcti rect_left = {rect.xmin, xmid, rect.ymin, rect.ymax};
+      const rcti rect_right = {xmid, rect.xmax, rect.ymin, rect.ymax};
+      return object_select_surface_rect_exec(
+                 vc, rect_left, select_filter, base_by_object_select_id, r_bases_inside) &&
+             object_select_surface_rect_exec(
+                 vc, rect_right, select_filter, base_by_object_select_id, r_bases_inside);
+    }
+
+    const int ymid = rect.ymin + (height / 2);
+    const rcti rect_bottom = {rect.xmin, rect.xmax, rect.ymin, ymid};
+    const rcti rect_top = {rect.xmin, rect.xmax, ymid, rect.ymax};
+    return object_select_surface_rect_exec(
+               vc, rect_bottom, select_filter, base_by_object_select_id, r_bases_inside) &&
+           object_select_surface_rect_exec(
+               vc, rect_top, select_filter, base_by_object_select_id, r_bases_inside);
+  }
+
+  GPUSelectBuffer nearest_buffer;
+  const int nearest_hits = view3d_gpu_select(
+      vc, &nearest_buffer, &rect, VIEW3D_SELECT_PICK_NEAREST, select_filter);
+  if (nearest_hits < 0) {
+    return false;
+  }
+
+  object_select_surface_hits_apply(nearest_buffer.storage.as_span().take_front(nearest_hits),
+                                   base_by_object_select_id,
+                                   r_bases_inside);
+  return true;
+}
+
+struct ObjectSelectSurfaceLassoData {
+  const ViewContext *vc;
+  eV3DSelectObjectFilter select_filter;
+  const blender::Map<uint32_t, Base *> *base_by_object_select_id;
+  blender::Set<Base *> *bases_inside;
+  int xmin;
+  int ymin;
+  bool success;
+};
+
+static void object_select_surface_lasso_cb(int x, int x_end, int y, void *user_data)
+{
+  ObjectSelectSurfaceLassoData *data = static_cast<ObjectSelectSurfaceLassoData *>(user_data);
+  if (!data->success) {
+    return;
+  }
+
+  const rcti rect = {data->xmin + x, data->xmin + x_end, data->ymin + y, data->ymin + y + 1};
+  data->success = object_select_surface_rect_exec(data->vc,
+                                                  rect,
+                                                  data->select_filter,
+                                                  *data->base_by_object_select_id,
+                                                  *data->bases_inside);
+}
+
+static bool object_select_lasso_surface_bitmap(const ViewContext *vc,
+                                               const Span<int2> mcoords,
+                                               const eV3DSelectObjectFilter select_filter,
+                                               const blender::Map<uint32_t, Base *> &base_by_object_select_id,
+                                               blender::Set<Base *> &r_bases_inside)
+{
+  rcti lasso_rect;
+  BLI_lasso_boundbox(&lasso_rect, mcoords);
+
+  ObjectSelectSurfaceLassoData data = {
+      vc, select_filter, &base_by_object_select_id, &r_bases_inside, lasso_rect.xmin, lasso_rect.ymin, true};
+  BLI_bitmap_draw_2d_poly_v2i_n(lasso_rect.xmin,
+                                lasso_rect.ymin,
+                                lasso_rect.xmax + 1,
+                                lasso_rect.ymax + 1,
+                                mcoords,
+                                object_select_surface_lasso_cb,
+                                &data);
+  return data.success;
+}
+
 
 
 static bool do_lasso_select_objects(const ViewContext *vc,
@@ -588,89 +748,50 @@ static bool do_lasso_select_objects(const ViewContext *vc,
   }
   BKE_view_layer_synced_ensure(vc->scene, vc->view_layer);
 
-  if (!ts->select_through) {
-    /* GPU-based depth-aware lasso select: run GPU selection on the lasso bounding rect,
-     * then post-filter hits to only include objects whose origin falls inside the lasso. */
-    rcti lasso_rect;
-    BLI_lasso_boundbox(&lasso_rect, mcoords);
-
-    GPUSelectBuffer buffer;
+  {
+    ListBase *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
+    const blender::Map<uint32_t, Base *> base_by_object_select_id = object_select_id_base_map_create(
+        v3d, object_bases);
+    blender::Set<Base *> bases_inside;
     const eV3DSelectObjectFilter select_filter = ED_view3d_select_filter_from_mode(vc->scene,
                                                                                     vc->obact);
-    /* Temporarily hide overlays/extras for depth-aware selection. */
-    short saved_flag = v3d->flag;
-    short saved_flag2 = v3d->flag2;
-    int saved_overlay_flag = v3d->overlay.flag;
-    v3d->flag2 |= V3D_HIDE_OVERLAYS;
-    v3d->flag &= ~V3D_DRAW_CENTERS;
-    v3d->overlay.flag |= V3D_OVERLAY_HIDE_OBJECT_XTRAS | V3D_OVERLAY_HIDE_OBJECT_ORIGINS |
-                          V3D_OVERLAY_HIDE_MOTION_PATHS;
 
-    const int hits = view3d_gpu_select(
-        vc, &buffer, &lasso_rect, VIEW3D_SELECT_ALL, select_filter);
-
-    v3d->flag = saved_flag;
-    v3d->flag2 = saved_flag2;
-    v3d->overlay.flag = saved_overlay_flag;
-
-    /* Collect objects that the GPU reports as visible in the bounding rect. */
-    blender::Set<uint32_t> gpu_hit_objects;
-    if (hits > 0) {
-      for (const GPUSelectResult *buf_iter = buffer.storage.data(),
-                                 *buf_end = buf_iter + hits;
-           buf_iter < buf_end;
-           buf_iter++)
-      {
-        gpu_hit_objects.add(buf_iter->id & 0xFFFF);
-      }
+    std::optional<ObjectSelectSurfaceContext> select_ctx;
+    if (!ts->select_through) {
+      select_ctx.emplace(object_select_surface_context_begin(v3d));
     }
 
-    ListBase *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
+    const bool success = object_select_lasso_surface_bitmap(
+        vc, mcoords, select_filter, base_by_object_select_id, bases_inside);
+
+    if (select_ctx.has_value()) {
+      object_select_surface_context_end(v3d, *select_ctx);
+    }
+
+    if (!success) {
+      if (changed) {
+        DEG_id_tag_update(&vc->scene->id, ID_RECALC_SELECT);
+        WM_main_add_notifier(NC_SCENE | ND_OB_SELECT, vc->scene);
+      }
+      return changed;
+    }
+
     LISTBASE_FOREACH (Base *, base, object_bases) {
-      if (BASE_SELECTABLE(v3d, base)) {
-        const bool is_select = base->flag & BASE_SELECTED;
-        /* Object must be both: visible via GPU selection AND have its origin inside the lasso. */
-        float region_co[2];
-        const uint32_t hit_object = base->object->runtime->select_id & 0xFFFF;
-        const bool is_inside = gpu_hit_objects.contains(hit_object) &&
-                               (ED_view3d_project_base(vc->region, base, region_co) ==
-                                V3D_PROJ_RET_OK) &&
-                               BLI_lasso_is_point_inside(
-                                   mcoords, int(region_co[0]), int(region_co[1]), INT_MAX);
-        const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
-        if (sel_op_result != -1) {
-          blender::ed::object::base_select(base,
-                                           sel_op_result ? blender::ed::object::BA_SELECT :
-                                                           blender::ed::object::BA_DESELECT);
-          changed = true;
-        }
+      if (!BASE_SELECTABLE(v3d, base)) {
+        continue;
       }
-    }
-  }
-  else {
-    /* Select Through ON: standard origin-based lasso selection. */
-    LISTBASE_FOREACH (Base *, base, BKE_view_layer_object_bases_get(vc->view_layer)) {
-      if (BASE_SELECTABLE(v3d, base)) {
-        float region_co[2];
-        const bool is_select = base->flag & BASE_SELECTED;
-        const bool is_inside = (ED_view3d_project_base(vc->region, base, region_co) ==
-                                V3D_PROJ_RET_OK) &&
-                               BLI_lasso_is_point_inside(mcoords,
-                                                         int(region_co[0]),
-                                                         int(region_co[1]),
-                                                         /* Dummy value. */
-                                                         INT_MAX);
-        const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
-        if (sel_op_result != -1) {
-          blender::ed::object::base_select(base,
-                                           sel_op_result ? blender::ed::object::BA_SELECT :
-                                                           blender::ed::object::BA_DESELECT);
-          changed = true;
-        }
-      }
-    }
-  }
 
+      const bool is_select = base->flag & BASE_SELECTED;
+      const bool is_inside = bases_inside.contains(base);
+      const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
+      if (sel_op_result != -1) {
+        blender::ed::object::base_select(base,
+                                         sel_op_result ? blender::ed::object::BA_SELECT :
+                                                         blender::ed::object::BA_DESELECT);
+        changed = true;
+      }
+    }
+  }
   if (changed) {
     DEG_id_tag_update(&vc->scene->id, ID_RECALC_SELECT);
     WM_main_add_notifier(NC_SCENE | ND_OB_SELECT, vc->scene);
@@ -4507,59 +4628,27 @@ static bool do_object_box_select(bContext *C,
 
   ListBase *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
   blender::Set<Base *> bases_inside;
+  const blender::Map<uint32_t, Base *> base_by_object_select_id = object_select_id_base_map_create(
+      v3d, object_bases);
+  const eV3DSelectObjectFilter select_filter = ED_view3d_select_filter_from_mode(vc->scene,
+                                                                                  vc->obact);
 
-  {
-    GPUSelectBuffer buffer;
-    const eV3DSelectObjectFilter select_filter = ED_view3d_select_filter_from_mode(vc->scene,
-                                                                                    vc->obact);
-    /* When Select Through is OFF, temporarily hide overlays/extras so the depth-aware
-     * selection shaders can use mesh surfaces for occlusion. Restore flags after the call. */
-    short saved_flag = v3d->flag;
-    short saved_flag2 = v3d->flag2;
-    int saved_overlay_flag = v3d->overlay.flag;
-    if (!ts->select_through) {
-      v3d->flag2 |= V3D_HIDE_OVERLAYS;
-      v3d->flag &= ~V3D_DRAW_CENTERS;
-      v3d->overlay.flag |= V3D_OVERLAY_HIDE_OBJECT_XTRAS | V3D_OVERLAY_HIDE_OBJECT_ORIGINS |
-                            V3D_OVERLAY_HIDE_MOTION_PATHS;
-    }
-    const int hits = view3d_gpu_select(
-        vc, &buffer, rect, VIEW3D_SELECT_ALL, select_filter);
-    /* Restore original flags. */
-    v3d->flag = saved_flag;
-    v3d->flag2 = saved_flag2;
-    v3d->overlay.flag = saved_overlay_flag;
+  std::optional<ObjectSelectSurfaceContext> select_ctx;
+  if (!ts->select_through) {
+    select_ctx.emplace(object_select_surface_context_begin(v3d));
+  }
 
-    if ((hits == -1) && !SEL_OP_USE_OUTSIDE(sel_op)) {
-      if (changed) {
-        object_select_tag_updates(*C, *vc->scene);
-        return true;
-      }
-    }
+  const bool success = object_select_surface_rect_exec(
+      vc, *rect, select_filter, base_by_object_select_id, bases_inside);
 
-    if (hits > 0) {
-      blender::Map<uint32_t, Base *> base_by_object_select_id;
-      LISTBASE_FOREACH (Base *, base, object_bases) {
-        if (BASE_SELECTABLE(v3d, base)) {
-          const uint32_t select_id = base->object->runtime->select_id;
-          if ((select_id & 0x0000FFFF) != 0) {
-            const uint hit_object = select_id & 0xFFFF;
-            base_by_object_select_id.add(hit_object, base);
-          }
-        }
-      }
+  if (select_ctx.has_value()) {
+    object_select_surface_context_end(v3d, *select_ctx);
+  }
 
-      for (const GPUSelectResult *buf_iter = buffer.storage.data(),
-                                 *buf_end = buf_iter + hits;
-           buf_iter < buf_end;
-           buf_iter++)
-      {
-        const uint32_t select_id = buf_iter->id;
-        const uint32_t hit_object = select_id & 0xFFFF;
-        if (Base *base = base_by_object_select_id.lookup_default(hit_object, nullptr)) {
-          bases_inside.add(base);
-        }
-      }
+  if (!success && !SEL_OP_USE_OUTSIDE(sel_op)) {
+    if (changed) {
+      object_select_tag_updates(*C, *vc->scene);
+      return true;
     }
   }
 
@@ -5774,9 +5863,6 @@ static bool object_circle_select(const ViewContext *vc,
   View3D *v3d = vc->v3d;
   ToolSettings *ts = scene->toolsettings;
 
-  const float radius_squared = rad * rad;
-  const float mval_fl[2] = {float(mval[0]), float(mval[1])};
-
   bool changed = false;
   if (SEL_OP_USE_PRE_DESELECT(sel_op)) {
     changed |= object_deselect_all_visible(vc->scene, vc->view_layer, vc->v3d);
@@ -5785,83 +5871,53 @@ static bool object_circle_select(const ViewContext *vc,
   const int select_flag = select ? BASE_SELECTED : 0;
   BKE_view_layer_synced_ensure(scene, view_layer);
 
-  if (!ts->select_through) {
-    /* GPU-based depth-aware circle select: run GPU selection on the circle's bounding rect,
-     * then post-filter hits to only include objects whose origin falls inside the circle. */
-    rcti circle_rect;
-    circle_rect.xmin = int(mval[0] - rad);
-    circle_rect.xmax = int(mval[0] + rad);
-    circle_rect.ymin = int(mval[1] - rad);
-    circle_rect.ymax = int(mval[1] + rad);
-
-    GPUSelectBuffer buffer;
+  {
+    ListBase *object_bases = BKE_view_layer_object_bases_get(view_layer);
+    const blender::Map<uint32_t, Base *> base_by_object_select_id = object_select_id_base_map_create(
+        v3d, object_bases);
+    blender::Set<Base *> bases_inside;
     const eV3DSelectObjectFilter select_filter = ED_view3d_select_filter_from_mode(vc->scene,
                                                                                     vc->obact);
-    /* Temporarily hide overlays/extras for depth-aware selection. */
-    short saved_flag = v3d->flag;
-    short saved_flag2 = v3d->flag2;
-    int saved_overlay_flag = v3d->overlay.flag;
-    v3d->flag2 |= V3D_HIDE_OVERLAYS;
-    v3d->flag &= ~V3D_DRAW_CENTERS;
-    v3d->overlay.flag |= V3D_OVERLAY_HIDE_OBJECT_XTRAS | V3D_OVERLAY_HIDE_OBJECT_ORIGINS |
-                          V3D_OVERLAY_HIDE_MOTION_PATHS;
+    const int radius = int(rad + 1.0f);
+    const int radius_sq = radius * radius;
 
-    const int hits = view3d_gpu_select(
-        vc, &buffer, &circle_rect, VIEW3D_SELECT_ALL, select_filter);
+    std::optional<ObjectSelectSurfaceContext> select_ctx;
+    if (!ts->select_through) {
+      select_ctx.emplace(object_select_surface_context_begin(v3d));
+    }
 
-    v3d->flag = saved_flag;
-    v3d->flag2 = saved_flag2;
-    v3d->overlay.flag = saved_overlay_flag;
+    bool success = true;
+    for (int y = -radius; y <= radius; y++) {
+      const int delta = radius_sq - (y * y);
+      if (delta <= 0) {
+        continue;
+      }
 
-    /* Collect objects that the GPU reports as visible in the bounding rect. */
-    blender::Set<uint32_t> gpu_hit_objects;
-    if (hits > 0) {
-      for (const GPUSelectResult *buf_iter = buffer.storage.data(),
-                                 *buf_end = buf_iter + hits;
-           buf_iter < buf_end;
-           buf_iter++)
+      const int x = int(std::sqrt(float(delta - 1)));
+      const rcti rect = {mval[0] - x, mval[0] + x + 1, mval[1] + y, mval[1] + y + 1};
+      if (!object_select_surface_rect_exec(
+              vc, rect, select_filter, base_by_object_select_id, bases_inside))
       {
-        gpu_hit_objects.add(buf_iter->id & 0xFFFF);
+        success = false;
+        break;
       }
     }
 
-    LISTBASE_FOREACH (Base *, base, BKE_view_layer_object_bases_get(view_layer)) {
-      if (BASE_SELECTABLE(v3d, base) && ((base->flag & BASE_SELECTED) != select_flag)) {
-        float screen_co[2];
-        const uint32_t hit_object = base->object->runtime->select_id & 0xFFFF;
-        if (gpu_hit_objects.contains(hit_object) &&
-            ED_view3d_project_float_global(vc->region,
-                                           base->object->object_to_world().location(),
-                                           screen_co,
-                                           V3D_PROJ_TEST_CLIP_DEFAULT) == V3D_PROJ_RET_OK)
-        {
-          if (len_squared_v2v2(mval_fl, screen_co) <= radius_squared) {
-            blender::ed::object::base_select(
-                base,
-                select ? blender::ed::object::BA_SELECT : blender::ed::object::BA_DESELECT);
-            changed = true;
-          }
-        }
-      }
+    if (select_ctx.has_value()) {
+      object_select_surface_context_end(v3d, *select_ctx);
     }
-  }
-  else {
-    /* Select Through ON: standard origin-based circle selection. */
-    LISTBASE_FOREACH (Base *, base, BKE_view_layer_object_bases_get(view_layer)) {
-      if (BASE_SELECTABLE(v3d, base) && ((base->flag & BASE_SELECTED) != select_flag)) {
-        float screen_co[2];
-        if (ED_view3d_project_float_global(vc->region,
-                                           base->object->object_to_world().location(),
-                                           screen_co,
-                                           V3D_PROJ_TEST_CLIP_DEFAULT) == V3D_PROJ_RET_OK)
-        {
-          if (len_squared_v2v2(mval_fl, screen_co) <= radius_squared) {
-            blender::ed::object::base_select(
-                base,
-                select ? blender::ed::object::BA_SELECT : blender::ed::object::BA_DESELECT);
-            changed = true;
-          }
-        }
+
+    if (!success) {
+      return changed;
+    }
+
+    LISTBASE_FOREACH (Base *, base, object_bases) {
+      if (BASE_SELECTABLE(v3d, base) && ((base->flag & BASE_SELECTED) != select_flag) &&
+          bases_inside.contains(base))
+      {
+        blender::ed::object::base_select(
+            base, select ? blender::ed::object::BA_SELECT : blender::ed::object::BA_DESELECT);
+        changed = true;
       }
     }
   }
