@@ -3258,6 +3258,12 @@ void blo_do_versions_500(FileData *fd, Library * /*lib*/, Main *bmain)
     }
   }
 
+  if (!DNA_struct_member_exists(fd->filesdna, "ToolSettings", "char", "select_through")) {
+    LISTBASE_FOREACH (Scene *, scene, &bmain->scenes) {
+      scene->toolsettings->select_through = true;
+    }
+  }
+
   if (!MAIN_VERSION_FILE_ATLEAST(bmain, 500, 10)) {
     LISTBASE_FOREACH (Scene *, scene, &bmain->scenes) {
       LISTBASE_FOREACH (ViewLayer *, view_layer, &scene->view_layers) {
