@@ -190,6 +190,8 @@ enum {
   BLOCK_QUICK_SETUP = 1 << 26,
   /** Don't accelerator keys for the items in the block. */
   BLOCK_NO_ACCELERATOR_KEYS = 1 << 27,
+  /** Don't close the popup when clicking outside of it. */
+  BLOCK_NO_OUTSIDE_CLICK_CLOSE = 1 << 28,
 };
 
 /** #PopupBlockHandle.menuretval */
@@ -764,6 +766,8 @@ Layout *popup_menu_layout(PopupMenu *pup);
 void popup_menu_reports(bContext *C, ReportList *reports) ATTR_NONNULL();
 wmOperatorStatus popup_menu_invoke(bContext *C, const char *idname, ReportList *reports)
     ATTR_NONNULL(1, 2);
+wmOperatorStatus popup_menu_invoke(
+    bContext *C, const char *idname, ReportList *reports, bool keep_open) ATTR_NONNULL(1, 2);
 
 /**
  * If \a block is displayed in a popup menu, tag it for closing.

@@ -168,6 +168,7 @@ struct PopupMenu {
 
   int mx, my;
   bool popup, slideout;
+  bool keep_open = false;
 
   std::function<void(bContext *C, Layout *layout)> menu_func;
 };
@@ -293,7 +294,13 @@ static Block *block_func_POPUP(bContext *C, PopupBlockHandle *handle, void *arg_
 
   block_layout_resolve(block);
 
-  block_flag_enable(block, BLOCK_MOVEMOUSE_QUIT | BLOCK_NUMSELECT);
+  block_flag_enable(block, BLOCK_NUMSELECT);
+  if (pup->keep_open) {
+    block_flag_enable(block, BLOCK_KEEP_OPEN | BLOCK_NO_OUTSIDE_CLICK_CLOSE);
+  }
+  else {
+    block_flag_enable(block, BLOCK_MOVEMOUSE_QUIT);
+  }
 
   if (pup->popup) {
     int offset[2] = {0, 0};
@@ -396,12 +403,14 @@ static PopupBlockHandle *ui_popup_menu_create_impl(
     Button *but,
     const char *title,
     std::function<void(bContext *, Layout *)> menu_func,
-    const bool can_refresh)
+    const bool can_refresh,
+    const bool keep_open)
 {
   wmWindow *window = CTX_wm_window(C);
 
   PopupMenu *pup = MEM_new<PopupMenu>(__func__);
   pup->title = title;
+  pup->keep_open = keep_open;
   /* menu is created from a callback */
   pup->menu_func = menu_func;
   if (but) {
@@ -442,6 +451,7 @@ PopupBlockHandle *popup_menu_create(
       but,
       nullptr,
       [menu_func, arg](bContext *C, Layout *layout) { menu_func(C, layout, arg); },
+      false,
       false);
 }
 
@@ -451,19 +461,31 @@ PopupBlockHandle *popup_menu_create(
 /** \name Popup Menu API with begin & end
  * \{ */
 
-static void create_title_button(Layout &layout, const char *title, int icon)
+static void create_title_button(Layout &layout,
+                                const char *title,
+                                int icon,
+                                const bool show_close_button)
 {
-  Block *block = layout.block();
-  char titlestr[256];
-
-  if (icon) {
-    SNPRINTF_UTF8(titlestr, " %s", title);
-    uiDefIconTextBut(block, ButtonType::Label, icon, titlestr, 0, 0, 200, UI_UNIT_Y, nullptr, "");
+  if (show_close_button) {
+    Layout &row = layout.row(true);
+    Layout &title_row = row.row(false);
+    title_row.label(title, icon);
+    row.op("WM_OT_popup_close", "", ICON_X);
   }
   else {
-    Button *but = uiDefBut(
-        block, ButtonType::Label, title, 0, 0, 200, UI_UNIT_Y, nullptr, 0.0, 0.0, "");
-    but->drawflag = BUT_TEXT_LEFT;
+    Block *block = layout.block();
+    char titlestr[256];
+
+    if (icon) {
+      SNPRINTF_UTF8(titlestr, " %s", title);
+      uiDefIconTextBut(
+          block, ButtonType::Label, icon, titlestr, 0, 0, 200, UI_UNIT_Y, nullptr, "");
+    }
+    else {
+      Button *but = uiDefBut(
+          block, ButtonType::Label, title, 0, 0, 200, UI_UNIT_Y, nullptr, 0.0, 0.0, "");
+      but->drawflag = BUT_TEXT_LEFT;
+    }
   }
 
   layout.separator();
@@ -481,7 +503,7 @@ PopupMenu *popup_menu_begin_ex(bContext *C, const char *title, const char *block
   pup->block->handle = MEM_new<PopupBlockHandle>(__func__);
 
   if (title[0]) {
-    create_title_button(*pup->layout, title, icon);
+    create_title_button(*pup->layout, title, icon, false);
   }
 
   return pup;
@@ -603,20 +625,22 @@ void popup_menu_reports(bContext *C, ReportList *reports)
 static void ui_popup_menu_create_from_menutype(bContext *C,
                                                MenuType *mt,
                                                const char *title,
-                                               const int icon)
+                                               const int icon,
+                                               const bool keep_open)
 {
   PopupBlockHandle *handle = ui_popup_menu_create_impl(
       C,
       nullptr,
       nullptr,
       title,
-      [mt, title, icon](bContext *C, Layout *layout) -> void {
+      [mt, title, icon, keep_open](bContext *C, Layout *layout) -> void {
         if (title && title[0]) {
-          create_title_button(*layout, title, icon);
+          create_title_button(*layout, title, icon, keep_open);
         }
         item_menutype_func(C, layout, mt);
       },
-      true);
+      true,
+      keep_open);
 
   STRNCPY_UTF8(handle->menu_idname, mt->idname);
 
@@ -630,6 +654,12 @@ static void ui_popup_menu_create_from_menutype(bContext *C,
 }
 
 wmOperatorStatus popup_menu_invoke(bContext *C, const char *idname, ReportList *reports)
+{
+  return popup_menu_invoke(C, idname, reports, false);
+}
+
+wmOperatorStatus popup_menu_invoke(
+    bContext *C, const char *idname, ReportList *reports, const bool keep_open)
 {
   MenuType *mt = WM_menutype_find(idname, true);
 
@@ -648,7 +678,7 @@ wmOperatorStatus popup_menu_invoke(bContext *C, const char *idname, ReportList *
 
   const char *title = CTX_IFACE_(mt->translation_context, mt->label);
   if (allow_refresh) {
-    ui_popup_menu_create_from_menutype(C, mt, title, ICON_NONE);
+    ui_popup_menu_create_from_menutype(C, mt, title, ICON_NONE, keep_open);
   }
   else {
     /* If no refresh is needed, create the block directly. */
