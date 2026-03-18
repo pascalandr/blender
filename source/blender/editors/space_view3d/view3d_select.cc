@@ -591,19 +591,19 @@ static void object_select_surface_context_end(View3D *v3d,
 }
 
 static blender::Map<uint32_t, Base *> object_select_id_base_map_create(const View3D *v3d,
-                                                                       ListBase *object_bases)
+                                                                       ListBaseT<Base> *object_bases)
 {
   blender::Map<uint32_t, Base *> base_by_object_select_id;
 
-  LISTBASE_FOREACH (Base *, base, object_bases) {
-    if (!BASE_SELECTABLE(v3d, base)) {
+  for (Base &base : *object_bases) {
+    if (!BASE_SELECTABLE(v3d, &base)) {
       continue;
     }
 
-    const uint32_t select_id = base->object->runtime->select_id;
+    const uint32_t select_id = base.object->runtime->select_id;
     const uint32_t object_select_id = select_id & 0xFFFF;
     if (object_select_id != 0) {
-      base_by_object_select_id.add(object_select_id, base);
+      base_by_object_select_id.add(object_select_id, &base);
     }
   }
 
@@ -635,7 +635,8 @@ static bool object_select_surface_rect_exec(
   }
 
   GPUSelectBuffer buffer;
-  const int hits = view3d_gpu_select(vc, &buffer, &rect, VIEW3D_SELECT_ALL, select_filter);
+  const int hits = view3d_gpu_select(
+      vc, &buffer, &rect, VIEW3D_SELECT_ALL, select_filter, eV3DSelectShape::BOX);
   if (hits >= 0) {
     object_select_surface_hits_apply(
         buffer.storage.as_span().take_front(hits), base_by_object_select_id, r_bases_inside);
@@ -666,7 +667,7 @@ static bool object_select_surface_rect_exec(
 
   GPUSelectBuffer nearest_buffer;
   const int nearest_hits = view3d_gpu_select(
-      vc, &nearest_buffer, &rect, VIEW3D_SELECT_PICK_NEAREST, select_filter);
+      vc, &nearest_buffer, &rect, VIEW3D_SELECT_PICK_NEAREST, select_filter, eV3DSelectShape::BOX);
   if (nearest_hits < 0) {
     return false;
   }
@@ -739,7 +740,7 @@ static bool do_lasso_select_objects(const ViewContext *vc,
   BKE_view_layer_synced_ensure(vc->scene, vc->view_layer);
 
   {
-    ListBase *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
+    ListBaseT<Base> *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
     const blender::Map<uint32_t, Base *> base_by_object_select_id = object_select_id_base_map_create(
         v3d, object_bases);
     blender::Set<Base *> bases_inside;
@@ -766,16 +767,16 @@ static bool do_lasso_select_objects(const ViewContext *vc,
       return changed;
     }
 
-    LISTBASE_FOREACH (Base *, base, object_bases) {
-      if (!BASE_SELECTABLE(v3d, base)) {
+    for (Base &base : *object_bases) {
+      if (!BASE_SELECTABLE(v3d, &base)) {
         continue;
       }
 
-      const bool is_select = base->flag & BASE_SELECTED;
-      const bool is_inside = bases_inside.contains(base);
+      const bool is_select = base.flag & BASE_SELECTED;
+      const bool is_inside = bases_inside.contains(&base);
       const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
       if (sel_op_result != -1) {
-        ed::object::base_select(base,
+        ed::object::base_select(&base,
                                 sel_op_result ? ed::object::BA_SELECT : ed::object::BA_DESELECT);
         changed = true;
       }
@@ -4623,7 +4624,7 @@ static bool do_object_box_select(bContext *C,
     changed |= object_deselect_all_visible(vc->scene, vc->view_layer, vc->v3d);
   }
 
-  ListBase *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
+  ListBaseT<Base> *object_bases = BKE_view_layer_object_bases_get(vc->view_layer);
   blender::Set<Base *> bases_inside;
   const blender::Map<uint32_t, Base *> base_by_object_select_id = object_select_id_base_map_create(
       v3d, object_bases);
@@ -4649,13 +4650,13 @@ static bool do_object_box_select(bContext *C,
     }
   }
 
-  LISTBASE_FOREACH (Base *, base, object_bases) {
-    if (BASE_SELECTABLE(v3d, base)) {
-      const bool is_select = base->flag & BASE_SELECTED;
-      const bool is_inside = bases_inside.contains(base);
+  for (Base &base : *object_bases) {
+    if (BASE_SELECTABLE(v3d, &base)) {
+      const bool is_select = base.flag & BASE_SELECTED;
+      const bool is_inside = bases_inside.contains(&base);
       const int sel_op_result = ED_select_op_action_deselected(sel_op, is_select, is_inside);
       if (sel_op_result != -1) {
-        ed::object::base_select(base,
+        ed::object::base_select(&base,
                                 sel_op_result ? ed::object::BA_SELECT : ed::object::BA_DESELECT);
         changed = true;
       }
@@ -5827,7 +5828,7 @@ static bool object_circle_select(const ViewContext *vc,
   BKE_view_layer_synced_ensure(scene, view_layer);
 
   {
-    ListBase *object_bases = BKE_view_layer_object_bases_get(view_layer);
+    ListBaseT<Base> *object_bases = BKE_view_layer_object_bases_get(view_layer);
     const blender::Map<uint32_t, Base *> base_by_object_select_id = object_select_id_base_map_create(
         v3d, object_bases);
     blender::Set<Base *> bases_inside;
@@ -5866,12 +5867,12 @@ static bool object_circle_select(const ViewContext *vc,
       return changed;
     }
 
-    LISTBASE_FOREACH (Base *, base, object_bases) {
-      if (BASE_SELECTABLE(v3d, base) && ((base->flag & BASE_SELECTED) != select_flag) &&
-          bases_inside.contains(base))
+    for (Base &base : *object_bases) {
+      if (BASE_SELECTABLE(v3d, &base) && ((base.flag & BASE_SELECTED) != select_flag) &&
+          bases_inside.contains(&base))
       {
         blender::ed::object::base_select(
-            base, select ? blender::ed::object::BA_SELECT : blender::ed::object::BA_DESELECT);
+            &base, select ? blender::ed::object::BA_SELECT : blender::ed::object::BA_DESELECT);
         changed = true;
       }
     }

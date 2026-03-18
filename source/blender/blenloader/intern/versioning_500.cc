@@ -3340,14 +3340,14 @@ void blo_do_versions_500(FileData *fd, Library * /*lib*/, Main *bmain)
   }
 
   if (!DNA_struct_member_exists(fd->filesdna, "ToolSettings", "char", "mesh_select_through")) {
-    LISTBASE_FOREACH (Scene *, scene, &bmain->scenes) {
-      scene->toolsettings->mesh_select_through = false;
+    for (Scene &scene : bmain->scenes) {
+      scene.toolsettings->mesh_select_through = false;
     }
   }
 
   if (!DNA_struct_member_exists(fd->filesdna, "ToolSettings", "char", "select_through")) {
-    LISTBASE_FOREACH (Scene *, scene, &bmain->scenes) {
-      scene->toolsettings->select_through = true;
+    for (Scene &scene : bmain->scenes) {
+      scene.toolsettings->select_through = true;
     }
   }
 

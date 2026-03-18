@@ -26,7 +26,14 @@ StaticShader ShaderModule::shader_selectable(const char *create_info_name)
   std::string name = create_info_name;
 
   if (selection_type_ != SelectionType::DISABLED) {
-    name += depthaware_ ? "_selectable_depthaware" : "_selectable";
+    if (depthaware_) {
+      const std::string depthaware_name = name + "_selectable_depthaware";
+      name = (GPU_shader_create_info_get(depthaware_name.c_str()) != nullptr) ? depthaware_name :
+                                                                                 name + "_selectable";
+    }
+    else {
+      name += "_selectable";
+    }
   }
 
   if (clipping_enabled_) {
@@ -41,7 +48,14 @@ StaticShader ShaderModule::shader_selectable_no_clip(const char *create_info_nam
   std::string name = create_info_name;
 
   if (selection_type_ != SelectionType::DISABLED) {
-    name += depthaware_ ? "_selectable_depthaware" : "_selectable";
+    if (depthaware_) {
+      const std::string depthaware_name = name + "_selectable_depthaware";
+      name = (GPU_shader_create_info_get(depthaware_name.c_str()) != nullptr) ? depthaware_name :
+                                                                                 name + "_selectable";
+    }
+    else {
+      name += "_selectable";
+    }
   }
 
   return StaticShader(name);
