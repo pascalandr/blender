@@ -846,7 +846,9 @@ void BlenderSync::sync_render_passes(blender::RenderLayer &b_rlay,
     expected_passes.insert(name);
   }
 
-  PointerRNA crl = RNA_pointer_get(&b_view_layer.ptr, "cycles");
+  blender::PointerRNA view_layer_rna_ptr = RNA_pointer_create_id_subdata(
+      b_scene->id, blender::RNA_ViewLayer, &b_view_layer);
+  blender::PointerRNA crl = RNA_pointer_get(&view_layer_rna_ptr, "cycles");
   const bool use_denoising_all_light_passes = get_boolean(crl, "use_denoising_all_light_passes");
 
   /* Sync the passes that were defined in engine.py. */
