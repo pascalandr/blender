@@ -82,7 +82,6 @@ static PyObject *bpy_lib_modify_external(BPy_PropertyRNA * /*self*/, PyObject *a
       nullptr,
   };
   static _PyArg_Parser _parser = {
-      PY_ARG_PARSER_HEAD_COMPAT()
       "O&" /* `filepath` */
       "s"  /* `id_type` */
       "s"  /* `id_name` */
@@ -164,7 +163,9 @@ static PyObject *bpy_lib_modify_external(BPy_PropertyRNA * /*self*/, PyObject *a
   }
 
   ID *target_id = nullptr;
-  LISTBASE_FOREACH (ID *, id_iter, lb) {
+  for (ID *id_iter = static_cast<ID *>(lb->first); id_iter;
+       id_iter = static_cast<ID *>(id_iter->next))
+  {
     if (STREQ(id_iter->name + 2, id_name)) {
       target_id = id_iter;
       break;
