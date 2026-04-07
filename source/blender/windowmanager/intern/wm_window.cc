@@ -716,6 +716,12 @@ void WM_window_title_refresh(wmWindowManager *wm, wmWindow *win)
   }
 
   GHOST_IWindow *ghost_window = static_cast<GHOST_IWindow *>(win->runtime->ghostwin);
+  if (!win->runtime->title_override.empty()) {
+    ghost_window->setTitle(win->runtime->title_override.c_str());
+    wm_window_title_state_refresh(wm, win);
+    return;
+  }
+
   auto window_filepath_fn = (WM_capabilities_flag() & WM_CAPABILITY_WINDOW_PATH) ?
                                 std::optional([&ghost_window](const char *filepath) {
                                   ghost_window->setPath(filepath);
@@ -984,6 +990,26 @@ static void wm_window_ensure_eventstate(wmWindow *win)
 }
 
 static bool wm_window_update_size_position(wmWindow *win);
+
+static bool wm_window_size_lock_apply(wmWindow *win)
+{
+  if (!win->runtime->lock_size_y) {
+    return false;
+  }
+
+  const int lock_y = win->runtime->size_lock_y;
+  if (lock_y <= 0) {
+    return false;
+  }
+
+  if (win->sizey == lock_y) {
+    return false;
+  }
+
+  win->sizey = lock_y;
+  wm_window_set_size(win, win->sizex, lock_y);
+  return true;
+}
 
 /* Belongs to below. */
 static void wm_window_ghostwindow_add(wmWindowManager *wm,
@@ -1308,14 +1334,17 @@ wmWindow *WM_window_open(bContext *C,
   /* Changes rect to fit within desktop. */
   wm_window_check_size(&rect);
 
-  /* Reuse temporary windows when they share the same single area. */
+   /* Reuse temporary windows when they share the same single area.
+   * Exception: SPACE_TOOLWINDOW is never reused because each tool window
+   * carries its own tool_id and must remain independent. */
   wmWindow *win = nullptr;
   if (temp) {
     for (wmWindow &win_iter : wm->windows) {
       const bScreen *screen = WM_window_get_active_screen(&win_iter);
       if (screen && screen->temp && BLI_listbase_is_single(&screen->areabase)) {
         ScrArea *area = static_cast<ScrArea *>(screen->areabase.first);
-        if (space_type == (area->butspacetype ? area->butspacetype : area->spacetype)) {
+        int existing_type = area->butspacetype ? area->butspacetype : area->spacetype;
+        if (space_type == existing_type && space_type != SPACE_TOOLWINDOW) {
           win = &win_iter;
           break;
         }
@@ -1431,7 +1460,8 @@ wmWindow *WM_window_open(bContext *C,
   return nullptr;
 }
 
-wmWindow *WM_window_open_temp(bContext *C, const char *title, int space_type, bool dialog)
+wmWindow *WM_window_open_temp(
+    bContext *C, const char *title, int space_type, bool dialog, int size_x, int size_y)
 {
   rcti rect;
   WM_window_dpi_set_userdef(CTX_wm_window(C));
@@ -1450,9 +1480,12 @@ wmWindow *WM_window_open_temp(bContext *C, const char *title, int space_type, bo
   }
   else {
     wmWindow *win_cur = CTX_wm_window(C);
-    const int width = int((bounds_valid ? BLI_rctf_size_x(stored_bounds) : 800.0f) * UI_SCALE_FAC);
-    const int height = int((bounds_valid ? BLI_rctf_size_y(stored_bounds) : 600.0f) *
-                           UI_SCALE_FAC);
+    const float def_w = (size_x > 0) ? float(size_x) :
+                         (bounds_valid ? BLI_rctf_size_x(stored_bounds) : 800.0f);
+    const float def_h = (size_y > 0) ? float(size_y) :
+                         (bounds_valid ? BLI_rctf_size_y(stored_bounds) : 600.0f);
+    const int width = int(def_w * UI_SCALE_FAC);
+    const int height = int(def_h * UI_SCALE_FAC);
     /* Use eventstate, not event from _invoke, so this can be called through exec(). */
     const wmEvent *event = win_cur->runtime->eventstate;
     rect.xmin = event->xy[0];
@@ -1905,6 +1938,10 @@ static bool ghost_event_proc(const GHOST_IEvent *ghost_event, GHOST_TUserDataPtr
          * It might be good to eventually do that at GHOST level, but that is for another time.
          */
         if (wm_window_update_size_position(win)) {
+          if (type == GHOST_kEventWindowSize && wm_window_size_lock_apply(win)) {
+            break;
+          }
+
           const bScreen *screen = WM_window_get_active_screen(win);
 
           /* Debug prints. */
